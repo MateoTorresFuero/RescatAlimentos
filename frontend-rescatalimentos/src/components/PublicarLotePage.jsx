@@ -1,17 +1,19 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useLotes } from '../context/useLotes.js'
+import { apiRequest, mapLote } from '../api/client.js'
+import { useAuth } from '../context/useAuth.js'
 
 const categorias = ['Frescos', 'Lácteos', 'Carnes', 'Abarrotes']
-const TAMANO_MAXIMO_FOTO = 2 * 1024 * 1024
-
-function leerImagenComoDataUrl(archivo) {
-  return new Promise((resolve, reject) => {
-    const lector = new FileReader()
-    lector.onload = () => resolve(lector.result)
-    lector.onerror = () => reject(new Error('No se pudo leer la fotografía.'))
-    lector.readAsDataURL(archivo)
-  })
+const maxImageSizeBytes = 5 * 1024 * 1024
+const allowedImageTypes = ['image/jpeg', 'image/png', 'image/webp']
+const valoresIniciales = {
+  categoria: '',
+  descripcion: '',
+  pesoKg: '',
+  vencimiento: '',
+  requiereFrio: false,
+  pickupAddress: '',
+  imageUrl: '',
 }
 
 function formatearVencimiento(valor) {
@@ -25,18 +27,40 @@ function formatearVencimiento(valor) {
 }
 
 function PublicarLotePage() {
-  const { publicarLote, errorPersistencia } = useLotes()
-  const [valores, setValores] = useState({
-    categoria: '',
-    descripcion: '',
-    pesoKg: '',
-    vencimiento: '',
-    requiereFrio: false,
-  })
-  const [imagen, setImagen] = useState('')
-  const [nombreArchivo, setNombreArchivo] = useState('')
+  const { session } = useAuth()
+  const [valores, setValores] = useState(valoresIniciales)
   const [errores, setErrores] = useState({})
   const [mensaje, setMensaje] = useState('')
+  const [errorApi, setErrorApi] = useState('')
+  const [publicando, setPublicando] = useState(false)
+  const [publicaciones, setPublicaciones] = useState([])
+  const [cargandoPublicaciones, setCargandoPublicaciones] = useState(true)
+  const [eliminandoId, setEliminandoId] = useState('')
+  const [imageFile, setImageFile] = useState(null)
+  const [imagePreview, setImagePreview] = useState('')
+  const imageFileInput = useRef(null)
+
+  useEffect(() => {
+    if (!imagePreview) return undefined
+    return () => URL.revokeObjectURL(imagePreview)
+  }, [imagePreview])
+
+  useEffect(() => {
+    let active = true
+    apiRequest('/lotes/mis-publicaciones', { token: session.token })
+      .then((result) => {
+        if (active) setPublicaciones(result.map(mapLote))
+      })
+      .catch((error) => {
+        if (active) setErrorApi(error.message)
+      })
+      .finally(() => {
+        if (active) setCargandoPublicaciones(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [session.token])
 
   function actualizarCampo(evento) {
     const { checked, name, type, value } = evento.target
@@ -44,46 +68,44 @@ function PublicarLotePage() {
       ...actuales,
       [name]: type === 'checkbox' ? checked : value,
     }))
-    setErrores((actuales) => ({ ...actuales, [name]: '' }))
+    setErrores((actuales) => ({
+      ...actuales,
+      [name]: '',
+      ...(name === 'imageUrl' ? { imageFile: '' } : {}),
+    }))
     setMensaje('')
   }
 
-  async function seleccionarImagen(evento) {
-    const archivo = evento.target.files?.[0]
-    setImagen('')
-    setNombreArchivo('')
-    setErrores((actuales) => ({ ...actuales, imagen: '' }))
-    setMensaje('')
-
-    if (!archivo) return
-    if (!archivo.type.startsWith('image/')) {
-      setErrores((actuales) => ({
-        ...actuales,
-        imagen: 'Selecciona un archivo de imagen válido.',
-      }))
-      evento.target.value = ''
+  function seleccionarImagen(evento) {
+    const file = evento.target.files?.[0] || null
+    if (!file) {
+      setImageFile(null)
+      setImagePreview('')
       return
     }
-    if (archivo.size > TAMANO_MAXIMO_FOTO) {
+    if (file.size > maxImageSizeBytes) {
+      setImageFile(null)
+      setImagePreview('')
+      evento.target.value = ''
       setErrores((actuales) => ({
         ...actuales,
-        imagen: 'La fotografía debe pesar 2 MB o menos.',
+        imageFile: 'La imagen no puede superar 5 MiB.',
       }))
-      evento.target.value = ''
       return
     }
-
-    try {
-      const dataUrl = await leerImagenComoDataUrl(archivo)
-      setImagen(dataUrl)
-      setNombreArchivo(archivo.name)
-    } catch (error) {
+    if (!allowedImageTypes.includes(file.type)) {
+      setImageFile(null)
+      setImagePreview('')
+      evento.target.value = ''
       setErrores((actuales) => ({
         ...actuales,
-        imagen: error.message,
+        imageFile: 'El archivo debe ser JPEG, PNG o WebP.',
       }))
-      evento.target.value = ''
+      return
     }
+    setErrores((actuales) => ({ ...actuales, imageFile: '' }))
+    setImageFile(file)
+    setImagePreview(URL.createObjectURL(file))
   }
 
   function validarFormulario() {
@@ -98,52 +120,118 @@ function PublicarLotePage() {
       nuevosErrores.pesoKg = 'Ingresa un peso mayor que 0 kg.'
     }
 
-    const horasRestantes = (new Date(valores.vencimiento).getTime() - Date.now()) / 3600000
-    if (!valores.vencimiento || !Number.isFinite(horasRestantes)) {
+    const vencimiento = new Date(valores.vencimiento).getTime()
+    if (!valores.vencimiento || !Number.isFinite(vencimiento)) {
       nuevosErrores.vencimiento = 'Indica la fecha y hora de vencimiento.'
-    } else if (horasRestantes <= 6 || horasRestantes >= 48) {
+    } else if (vencimiento <= Date.now()) {
       nuevosErrores.vencimiento =
-        'El vencimiento debe ocurrir estrictamente después de 6 horas y antes de 48 horas desde ahora.'
+        'El vencimiento debe ser posterior al momento de publicación.'
     }
 
-    if (!imagen) nuevosErrores.imagen = 'Selecciona una fotografía del lote.'
+    if (!valores.pickupAddress.trim()) {
+      nuevosErrores.pickupAddress = 'Indica la dirección de recojo.'
+    }
+    if (valores.imageUrl.trim()) {
+      try {
+        const url = new URL(valores.imageUrl)
+        if (!['http:', 'https:'].includes(url.protocol)) {
+          throw new Error('URL inválida')
+        }
+      } catch {
+        nuevosErrores.imageUrl = 'Ingresa una URL de imagen válida (http o https).'
+      }
+    }
+    if (imageFile && valores.imageUrl.trim()) {
+      nuevosErrores.imageFile = 'Elige una URL o un archivo, no ambos.'
+      nuevosErrores.imageUrl = 'Elige una URL o un archivo, no ambos.'
+    }
+    if (errores.imageFile && !imageFile) {
+      nuevosErrores.imageFile = errores.imageFile
+    }
     setErrores(nuevosErrores)
     return Object.keys(nuevosErrores).length === 0
   }
 
-  function enviarFormulario(evento) {
+  async function enviarFormulario(evento) {
     evento.preventDefault()
     setMensaje('')
+    setErrorApi('')
     if (!validarFormulario()) {
       setMensaje('Revisa los campos indicados antes de publicar el lote.')
       return
     }
 
-    publicarLote({
-      id: `lote-${Date.now()}`,
-      categoria: valores.categoria,
-      descripcion: valores.descripcion.trim(),
-      pesoKg: Number(valores.pesoKg),
-      vencimiento: new Date(valores.vencimiento).toISOString(),
-      requiereFrio: valores.requiereFrio,
-      imagen,
-      donante: 'Donante de prueba',
-      distanciaKm: 2.1,
-      estado: 'DISPONIBLE',
-      origen: 'Datos de prueba',
-    })
-    setMensaje('Lote publicado correctamente como disponible en los datos de prueba.')
-    setValores({
-      categoria: '',
-      descripcion: '',
-      pesoKg: '',
-      vencimiento: '',
-      requiereFrio: false,
-    })
-    setImagen('')
-    setNombreArchivo('')
-    setErrores({})
-    evento.target.reset()
+    setPublicando(true)
+    try {
+      const lotValues = {
+        category: valores.categoria,
+        description: valores.descripcion.trim(),
+        weight_kg: Number(valores.pesoKg),
+        expires_at: new Date(valores.vencimiento).toISOString(),
+        requires_cold_chain: valores.requiereFrio,
+        pickup_address: valores.pickupAddress.trim(),
+      }
+      let endpoint = '/lotes'
+      let body = { ...lotValues, image_url: valores.imageUrl.trim() || null }
+      if (imageFile) {
+        endpoint = '/lotes/imagen'
+        body = new FormData()
+        Object.entries(lotValues).forEach(([name, value]) => {
+          body.append(name, String(value))
+        })
+        body.append('image_file', imageFile)
+      }
+      const createdLot = await apiRequest(endpoint, {
+        method: 'POST',
+        token: session.token,
+        body,
+      })
+      setPublicaciones((current) => [mapLote(createdLot), ...current])
+      setMensaje('Lote publicado correctamente y guardado en el backend.')
+      setValores(valoresIniciales)
+      setImageFile(null)
+      setImagePreview('')
+      if (imageFileInput.current) imageFileInput.current.value = ''
+      setErrores({})
+    } catch (error) {
+      setErrorApi(error.message)
+    } finally {
+      setPublicando(false)
+    }
+  }
+
+  async function eliminarPublicacion(lote) {
+    const confirmado = window.confirm(
+      `¿Eliminar la publicación "${lote.descripcion}"? Esta acción no se puede deshacer.`,
+    )
+    if (!confirmado) return
+
+    setErrorApi('')
+    setMensaje('')
+    setEliminandoId(lote.id)
+    try {
+      await apiRequest(`/lotes/${encodeURIComponent(lote.id)}`, {
+        method: 'DELETE',
+        token: session.token,
+      })
+      setPublicaciones((current) =>
+        current.filter((publicacion) => publicacion.id !== lote.id),
+      )
+      setMensaje('La publicación fue eliminada.')
+    } catch (error) {
+      setErrorApi(error.message)
+    } finally {
+      setEliminandoId('')
+    }
+  }
+
+  function textoEstado(estado) {
+    const estados = {
+      DISPONIBLE: 'Disponible',
+      RESERVADO: 'Reservado',
+      COMPLETADO: 'Completado',
+    }
+    return estados[estado] || estado
   }
 
   function campoConError(nombre) {
@@ -153,11 +241,11 @@ function PublicarLotePage() {
   return (
     <main className="access-page section-padding prototipo-page">
       <header className="access-heading">
-        <p className="eyebrow">Prototipo · Datos de prueba</p>
+        <p className="eyebrow">Donante</p>
         <h1>Publicar un lote</h1>
         <p>
           Comparte alimentos aptos para el consumo. La publicación estará
-          disponible para que un comedor de prueba la consulte y reserve.
+          disponible para que un comedor la consulte y reserve.
         </p>
       </header>
 
@@ -165,30 +253,26 @@ function PublicarLotePage() {
         <Link aria-current="page" className="button button-primary" to="/donante/publicar-lote">
           Publicar lote
         </Link>
-        <Link className="button prototipo-button-secondary" to="/comedor/dashboard">
-          Ver lotes disponibles
-        </Link>
       </nav>
-
-      {errorPersistencia && (
-        <p className="prototipo-storage-error" role="alert">
-          {errorPersistencia}
-        </p>
-      )}
 
       <div className="publicar-layout">
         <section aria-labelledby="formulario-lote-titulo" className="prototipo-panel">
           <h2 id="formulario-lote-titulo">Datos del alimento</h2>
           <p className="form-panel-intro">
-            El vencimiento debe estar entre 6 y 48 horas desde el momento de publicación.
+            Indica la fecha y hora de vencimiento real del alimento. Debe ser posterior al momento de publicación.
           </p>
           <form className="lote-form" noValidate onSubmit={enviarFormulario}>
             {mensaje && (
               <p
-                className={mensaje.startsWith('Lote publicado') ? 'form-message' : 'form-error-summary'}
-                role={mensaje.startsWith('Lote publicado') ? 'status' : 'alert'}
+                className="form-message"
+                role="status"
               >
                 {mensaje}
+              </p>
+            )}
+            {errorApi && (
+              <p className="form-error-summary" role="alert">
+                {errorApi}
               </p>
             )}
 
@@ -286,28 +370,66 @@ function PublicarLotePage() {
               <span>Este lote requiere cadena de frío</span>
             </label>
 
-            <label className="lote-campo" htmlFor="imagen">
-              Fotografía del lote
+            <label className="lote-campo" htmlFor="pickupAddress">
+              Dirección de recojo
               <input
-                accept="image/*"
-                aria-describedby={campoConError('imagen')}
-                aria-invalid={Boolean(errores.imagen)}
-                id="imagen"
-                name="imagen"
-                onChange={seleccionarImagen}
-                type="file"
+                aria-describedby={campoConError('pickupAddress')}
+                aria-invalid={Boolean(errores.pickupAddress)}
+                id="pickupAddress"
+                name="pickupAddress"
+                onChange={actualizarCampo}
+                type="text"
+                value={valores.pickupAddress}
               />
-              <span className="lote-ayuda">
-                Solo imágenes de hasta 2 MB. Se guardará una copia local para el prototipo.
-              </span>
-              {errores.imagen && (
-                <span className="field-error" id="imagen-error">
-                  {errores.imagen}
+              {errores.pickupAddress && (
+                <span className="field-error" id="pickupAddress-error">
+                  {errores.pickupAddress}
                 </span>
               )}
             </label>
-            <button className="button button-primary" type="submit">
-              Publicar lote
+
+            <label className="lote-campo" htmlFor="imageUrl">
+              URL de fotografía (opcional si subes un archivo)
+              <input
+                aria-describedby={campoConError('imageUrl')}
+                aria-invalid={Boolean(errores.imageUrl)}
+                id="imageUrl"
+                name="imageUrl"
+                onChange={actualizarCampo}
+                placeholder="https://..."
+                type="url"
+                value={valores.imageUrl}
+              />
+              {errores.imageUrl && (
+                <span className="field-error" id="imageUrl-error">
+                  {errores.imageUrl}
+                </span>
+              )}
+            </label>
+            <label className="lote-campo" htmlFor="imageFile">
+              O sube una fotografía (JPEG, PNG o WebP; máximo 5 MiB)
+              <input
+                accept="image/jpeg,image/png,image/webp"
+                aria-describedby={campoConError('imageFile')}
+                aria-invalid={Boolean(errores.imageFile)}
+                id="imageFile"
+                name="imageFile"
+                onChange={seleccionarImagen}
+                ref={imageFileInput}
+                type="file"
+              />
+              {errores.imageFile && (
+                <span className="field-error" id="imageFile-error">
+                  {errores.imageFile}
+                </span>
+              )}
+            </label>
+            <button
+              className="button button-primary"
+              disabled={publicando}
+              type="submit"
+            >
+              {publicando ? 'Publicando…' : 'Publicar lote'}
             </button>
           </form>
         </section>
@@ -315,17 +437,19 @@ function PublicarLotePage() {
         <aside aria-label="Vista previa del lote" className="prototipo-preview">
           <p className="eyebrow">Así lo verá un comedor</p>
           <article className="lote-card lote-preview-card">
-            {imagen ? (
-              <img alt={`Vista previa de ${valores.descripcion || 'la fotografía del lote'}`} src={imagen} />
+            {imagePreview || valores.imageUrl ? (
+              <img
+                alt={`Vista previa de ${valores.descripcion || 'la fotografía del lote'}`}
+                src={imagePreview || valores.imageUrl}
+              />
             ) : (
               <div aria-hidden="true" className="lote-imagen-vacia">
-                Fotografía del lote
+                Sin fotografía
               </div>
             )}
             <div className="lote-card-content">
               <div className="lote-card-heading">
                 <span className="lote-badge">{valores.categoria || 'Categoría'}</span>
-                <span className="lote-distancia">2.1 km</span>
               </div>
               <h2>{valores.descripcion || 'Nombre del alimento'}</h2>
               <p className="lote-peso">{valores.pesoKg || '—'} kg</p>
@@ -340,15 +464,64 @@ function PublicarLotePage() {
                 </div>
                 <div>
                   <dt>Donante</dt>
-                  <dd>Donante de prueba</dd>
+                  <dd>Tu cuenta</dd>
                 </div>
               </dl>
-              {nombreArchivo && <p className="lote-ayuda">Foto: {nombreArchivo}</p>}
-              <span className="lote-origen">Datos de prueba</span>
+              <span className="lote-origen">Vista previa · no se guarda hasta publicar</span>
             </div>
           </article>
         </aside>
       </div>
+      <section
+        aria-labelledby="mis-publicaciones-titulo"
+        className="donante-publicaciones"
+      >
+        <h2 id="mis-publicaciones-titulo">Mis lotes publicados</h2>
+        {cargandoPublicaciones ? (
+          <p role="status">Cargando tus publicaciones…</p>
+        ) : publicaciones.length ? (
+          <div aria-label="Mis lotes publicados" className="lotes-grid">
+            {publicaciones.map((lote) => (
+              <article className="lote-card" key={lote.id}>
+                <div className="lote-card-content">
+                  <div className="lote-card-heading">
+                    <span className="lote-badge">{lote.categoria}</span>
+                    <span
+                      className={`ruta-estado ruta-estado-${lote.estado.toLowerCase()}`}
+                    >
+                      {textoEstado(lote.estado)}
+                    </span>
+                  </div>
+                  <h3>{lote.descripcion}</h3>
+                  <p className="lote-peso">{lote.pesoKg} kg</p>
+                  {lote.estado === 'DISPONIBLE' ? (
+                    <button
+                      className="button prototipo-button-secondary"
+                      disabled={eliminandoId === lote.id}
+                      onClick={() => eliminarPublicacion(lote)}
+                      type="button"
+                    >
+                      {eliminandoId === lote.id
+                        ? 'Eliminando…'
+                        : 'Eliminar publicación'}
+                    </button>
+                  ) : (
+                    <p className="form-message" role="status">
+                      {lote.estado === 'RESERVADO'
+                        ? 'No puedes eliminar un lote reservado.'
+                        : 'No puedes eliminar un lote completado.'}
+                    </p>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <p className="prototipo-empty" role="status">
+            Aún no has publicado lotes.
+          </p>
+        )}
+      </section>
     </main>
   )
 }

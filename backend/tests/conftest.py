@@ -9,6 +9,10 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 os.environ.setdefault("DATABASE_URL", "sqlite://")
+os.environ.setdefault(
+    "JWT_SECRET_KEY",
+    "test-only-secret-key-that-is-at-least-thirty-two-bytes",
+)
 
 from app.api.dependencies import AuthenticatedActor, get_current_actor
 from app.db.base import Base
@@ -17,7 +21,7 @@ from app.main import create_app
 
 
 @pytest.fixture
-def client() -> Iterator[TestClient]:
+def client(tmp_path) -> Iterator[TestClient]:
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -29,7 +33,7 @@ def client() -> Iterator[TestClient]:
         autoflush=False,
         expire_on_commit=False,
     )
-    app = create_app("sqlite://")
+    app = create_app("sqlite://", upload_directory=tmp_path / "uploads")
     app.state.engine.dispose()
     app.state.engine = engine
     app.state.session_factory = session_factory
