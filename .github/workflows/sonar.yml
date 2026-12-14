@@ -1,0 +1,53 @@
+name: SonarQube Cloud Analysis
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  sonarcloud:
+    name: Test Coverage & SonarCloud
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 1. Cobertura Backend (Python / Pytest)
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Pytest with Coverage
+        working-directory: backend
+        env:
+          DATABASE_URL: sqlite:///./test_ci.db
+          JWT_SECRET_KEY: ci-test-secret-key-at-least-32-characters-long
+        run: |
+          pip install -r requirements-dev.txt pytest-cov
+          pytest --cov=app --cov-report=xml:coverage.xml
+
+      # 2. Cobertura Frontend (Node / Vitest)
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run Vitest with Coverage
+        working-directory: frontend-rescatalimentos
+        run: |
+          npm ci
+          npx vitest run --coverage --coverage.reporter=lcov
+
+      # 3. Enviar resultados a SonarCloud
+      - name: SonarCloud Scan
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
